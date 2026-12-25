@@ -9,8 +9,6 @@ import type {
 	FDSVisualizationMode,
 	FDSVisualizationModeArgs,
 	FDSVisualizationModeItem,
-	FDSVisualizationModeSchema,
-	FDSVisualizationModeSelection,
 } from '@liferay/js-api/data-set';
 
 const STYLE_ELEMENT_ID = 'liferay-sample-fds-timeline-style';
@@ -28,37 +26,45 @@ function addStyle() {
 	document.head.append(style);
 }
 
-function getValue(
-	item: FDSVisualizationModeItem,
-	name: string,
-	schema?: FDSVisualizationModeSchema
-) {
-	return item[schema?.[name] ?? name];
-}
-
 function createEntry(
 	dateTimeFormat: Intl.DateTimeFormat,
 	item: FDSVisualizationModeItem,
-	schema?: FDSVisualizationModeSchema,
-	selection?: FDSVisualizationModeSelection
+	{getItemValue, selection}: FDSVisualizationModeArgs
 ) {
 	const entry = document.createElement('li');
 
 	entry.className = 'liferay-sample-fds-timeline-entry';
 
-	const dateValue = getValue(item, 'date', schema);
+	const dates = document.createElement('div');
 
-	const date = typeof dateValue === 'string' ? new Date(dateValue) : null;
+	dates.className = 'liferay-sample-fds-timeline-date small text-secondary';
 
-	if (date) {
+	// The names are the sections of client-extension.yaml. The labels are only
+	// for the dates drawn here, not the ones the Data Set Manager shows.
+
+	[
+		['Created', 'createdDate'],
+		['Modified', 'modifiedDate'],
+	].forEach(([label, name]) => {
+		const dateValue = getItemValue(item, name);
+
+		const date = typeof dateValue === 'string' ? new Date(dateValue) : null;
+
+		if (!date || isNaN(date.getTime())) {
+			return;
+		}
+
 		const time = document.createElement('time');
 
-		time.className =
-			'liferay-sample-fds-timeline-date small text-secondary';
+		time.className = 'd-block';
 		time.dateTime = date.toISOString();
-		time.textContent = dateTimeFormat.format(date);
+		time.textContent = `${label}: ${dateTimeFormat.format(date)}`;
 
-		entry.append(time);
+		dates.append(time);
+	});
+
+	if (dates.childElementCount) {
+		entry.append(dates);
 	}
 
 	const title = document.createElement(selection ? 'label' : 'div');
@@ -68,9 +74,7 @@ function createEntry(
 	if (selection) {
 		const checkbox = document.createElement('input');
 
-		checkbox.checked = selection.selectedValues.includes(
-			item[selection.itemsKey]
-		);
+		checkbox.checked = selection.isSelected(item);
 		checkbox.className = 'mr-2';
 		checkbox.type = 'checkbox';
 
@@ -79,11 +83,11 @@ function createEntry(
 		title.append(checkbox);
 	}
 
-	title.append(String(getValue(item, 'title', schema) ?? ''));
+	title.append(String(getItemValue(item, 'title') ?? ''));
 
 	entry.append(title);
 
-	const descriptionValue = getValue(item, 'description', schema);
+	const descriptionValue = getItemValue(item, 'description');
 
 	if (descriptionValue) {
 		const description = document.createElement('p');
@@ -97,11 +101,19 @@ function createEntry(
 	return entry;
 }
 
-const fdsVisualizationMode: FDSVisualizationMode = (container) => {
-	const dateTimeFormat = new Intl.DateTimeFormat(
-		document.documentElement.lang || undefined,
-		{dateStyle: 'medium', timeZone: 'UTC'}
-	);
+const fdsVisualizationMode: FDSVisualizationMode = (container, {locale}) => {
+
+	// Items are created within the same second, so show the milliseconds.
+
+	const dateTimeFormat = new Intl.DateTimeFormat(locale, {
+		day: 'numeric',
+		fractionalSecondDigits: 3,
+		hour: 'numeric',
+		minute: 'numeric',
+		month: 'short',
+		second: 'numeric',
+		year: 'numeric',
+	});
 
 	addStyle();
 
@@ -112,17 +124,99 @@ const fdsVisualizationMode: FDSVisualizationMode = (container) => {
 
 	container.append(timeline);
 
-	const draw = ({items, schema, selection}: FDSVisualizationModeArgs) => {
+	// The data set hides its pagination and gives this visualization mode only
+	// the first page. The pages loaded after it are kept here and drawn after
+	// the data set's items every time update() is called, for example when an
+	// item is selected. The next page loads when the sentinel, always the last
+	// entry, scrolls into view.
+
+	const loadedItems: Array<FDSVisualizationModeItem> = [];
+
+	let args: FDSVisualizationModeArgs | undefined;
+	let failed = false;
+	let loading = false;
+	let nextPage = 2;
+	let pagesLeft = true;
+
+	const sentinel = document.createElement('li');
+
+	sentinel.ariaHidden = 'true';
+	sentinel.className = 'liferay-sample-fds-timeline-sentinel';
+
+	let observer: IntersectionObserver | undefined;
+
+	const render = (nextArgs: FDSVisualizationModeArgs) => {
+		args = nextArgs;
+
+		const items = [...nextArgs.items, ...loadedItems];
+
 		timeline.replaceChildren(
-			...items.map((item) =>
-				createEntry(dateTimeFormat, item, schema, selection)
-			)
+			...items.map((item) => createEntry(dateTimeFormat, item, nextArgs))
 		);
+
+		if (pagesLeft && items.length < nextArgs.total) {
+			timeline.append(sentinel);
+		}
+
+		// Observing again reports the sentinel even if it never left the view,
+		// which a page that does not fill the viewport needs.
+
+		observer?.unobserve(sentinel);
+		observer?.observe(sentinel);
 	};
 
+	const loadNextPage = () => {
+		if (!args || loading || failed || !pagesLeft) {
+			return;
+		}
+
+		loading = true;
+
+		const {getItemKey, items} = args;
+
+		args.loadPage(nextPage)
+			.then((page) => {
+				if (page.stale) {
+					return;
+				}
+
+				const keys = new Set(
+					[...items, ...loadedItems].map((item) => getItemKey(item))
+				);
+
+				loadedItems.push(
+					...page.items.filter((item) => !keys.has(getItemKey(item)))
+				);
+
+				nextPage = page.page + 1;
+				pagesLeft = !!page.items.length && page.page < page.lastPage;
+			})
+			.catch(() => {
+				failed = true;
+
+				sentinel.textContent = 'Could not load more items';
+			})
+			.finally(() => {
+				loading = false;
+
+				if (observer && args) {
+					render(args);
+				}
+			});
+	};
+
+	observer = new IntersectionObserver((entries) => {
+		if (entries.some((entry) => entry.isIntersecting)) {
+			loadNextPage();
+		}
+	});
+
 	return {
-		destroy: () => {},
-		update: draw,
+		destroy: () => {
+			observer?.disconnect();
+			observer = undefined;
+		},
+		update: render,
 	};
 };
 
